@@ -217,12 +217,9 @@ def build_forward(raw, mailbox, destination):
         "fromAddress": mailbox,
         "toAddress": destination,
         "subject": subject,
-        "contentType": "html",
+        "mailFormat": "html",
         "content": header + body,
     }
-    # Replying in Gmail should answer the real sender, not the Zoho mailbox.
-    if orig_from:
-        payload["replyTo"] = orig_from
     return payload
 
 
@@ -247,11 +244,9 @@ def build_forward_from_meta(meta, body_html, mailbox, destination):
         "fromAddress": mailbox,
         "toAddress": destination,
         "subject": meta.get("subject") or "(no subject)",
-        "contentType": "html",
+        "mailFormat": "html",
         "content": header + (body_html or "(empty message)"),
     }
-    if orig_from:
-        payload["replyTo"] = orig_from
     return payload
 
 
