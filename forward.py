@@ -97,12 +97,9 @@ def auth(token):
 
 
 def list_messages(acct, token, limit):
-    qs = urllib.parse.urlencode({
-        "limit": limit,
-        "sortBy": "time",
-        "sortOrder": "false",   # newest first
-        "includeSent": "false",
-    })
+    # Zoho rejects sortBy/sortOrder on this endpoint (PATTERN_NOT_MATCHED);
+    # the default order is newest first, which is what we want anyway.
+    qs = urllib.parse.urlencode({"limit": limit})
     url = (f"https://{api_host(acct)}/api/accounts/{acct['account_id']}"
            f"/messages/view?{qs}")
     return http_json("GET", url, headers=auth(token)).get("data", []) or []
