@@ -96,6 +96,22 @@ def auth(token):
     return {"Authorization": f"Zoho-oauthtoken {token}"}
 
 
+def resolve_account_id(acct, token):
+    """Look up the mailbox's accountId so the config doesn't have to carry it."""
+    if acct.get("account_id"):
+        return acct["account_id"]
+    url = f"https://{api_host(acct)}/api/accounts"
+    out = http_json("GET", url, headers=auth(token))
+    data = out.get("data") or {}
+    if isinstance(data, dict):
+        primary = data.get("primaryAccount") or {}
+        if primary.get("accountId"):
+            return primary["accountId"]
+    if isinstance(data, list) and data:
+        return data[0].get("accountId")
+    raise RuntimeError(f"could not resolve accountId for {acct['label']}")
+
+
 def list_messages(acct, token, limit):
     # Zoho rejects sortBy/sortOrder on this endpoint (PATTERN_NOT_MATCHED);
     # the default order is newest first, which is what we want anyway.
@@ -269,10 +285,22 @@ def save_state(state):
 # --------------------------------------------------------------------------
 
 def run():
-    try:
-        accounts = json.loads(os.environ["ZOHO_ACCOUNTS"])
-    except KeyError as e:
-        sys.exit(f"missing env var: {e}")
+    # Each mailbox can live in its own secret (ZOHO_ACCOUNT_SUPPORT, ...) or
+    # several can share one JSON array in ZOHO_ACCOUNTS.
+    accounts = []
+    for name in sorted(os.environ):
+        if not name.startswith("ZOHO_ACCOUNT"):
+            continue
+        raw = os.environ[name].strip()
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as e:
+            sys.exit(f"{name} is not valid JSON: {e}")
+        accounts.extend(parsed if isinstance(parsed, list) else [parsed])
+    if not accounts:
+        sys.exit("no accounts configured: set ZOHO_ACCOUNTS or ZOHO_ACCOUNT_<NAME>")
 
     state = load_state()
     cutoff_default = int(time.time() * 1000) - FIRST_RUN_LOOKBACK_HOURS * 3600_000
@@ -289,6 +317,7 @@ def run():
 
         try:
             token = access_token(acct)
+            acct["account_id"] = resolve_account_id(acct, token)
             messages = list_messages(acct, token, BATCH_LIMIT)
         except Exception as e:
             print(f"[{label}] FAILED to read mailbox: {e}", file=sys.stderr)
