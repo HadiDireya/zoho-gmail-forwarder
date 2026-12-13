@@ -24,6 +24,7 @@ jobs:
 
       - name: Forward mail
         env:
+          FORWARD_TO: pal.solara@gmail.com
           ZOHO_ACCOUNTS: ${{ secrets.ZOHO_ACCOUNTS }}
           ZOHO_ACCOUNT_SUPPORT: ${{ secrets.ZOHO_ACCOUNT_SUPPORT }}
           ZOHO_ACCOUNT_ORDERS: ${{ secrets.ZOHO_ACCOUNT_ORDERS }}
