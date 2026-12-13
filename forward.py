@@ -310,7 +310,8 @@ def run():
     for acct in accounts:
         label = acct["label"]
         mailbox = acct["email"]
-        destination = acct["forward_to"]
+        # FORWARD_TO, when set, overrides every account's own destination.
+        destination = os.environ.get("FORWARD_TO") or acct["forward_to"]
         acct_state = state.setdefault(label, {})
         last_seen = int(acct_state.get("last_received_time", cutoff_default))
         done_ids = set(acct_state.get("recent_ids", []))
