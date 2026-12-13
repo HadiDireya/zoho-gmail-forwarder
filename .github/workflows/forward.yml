@@ -1,0 +1,39 @@
+name: Zoho to Gmail
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # every 10 minutes
+  workflow_dispatch:          # manual run button
+
+concurrency:
+  group: zoho-forward
+  cancel-in-progress: false
+
+permissions:
+  contents: write             # needed to commit state.json back
+
+jobs:
+  forward:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Forward mail
+        env:
+          ZOHO_ACCOUNTS: ${{ secrets.ZOHO_ACCOUNTS }}
+        run: python forward.py
+
+      - name: Save state
+        if: always()
+        run: |
+          if [[ -n "$(git status --porcelain state.json)" ]]; then
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "state: $(date -u +%FT%TZ)"
+            git push
+          fi
