@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
-Forward mail from Zoho Mail (free plan) into Gmail.
+Forward mail from Zoho Mail (free plan) to any address.
 
-Zoho's free plan blocks POP/IMAP and forwarding, but the REST API still works.
-This polls each Zoho mailbox, pulls new messages as raw RFC822, and imports
-them into Gmail with users.messages.import -- which preserves the original
-From/Date/To headers instead of re-sending them as you.
+Zoho's free plan blocks POP, IMAP and its own forwarding feature, but the REST
+API still allows both reading and sending. This polls each Zoho mailbox, and
+re-sends anything new to the destination address through Zoho itself.
+
+Forwarded mail arrives From: <the Zoho address>, with Reply-To set to the
+original sender -- so hitting reply in Gmail answers the right person.
 
 Stdlib only. No pip install.
 """
 
+import email
+import email.policy
+import html
 import json
 import os
 import pathlib
@@ -23,10 +28,12 @@ STATE_PATH = pathlib.Path(os.environ.get("STATE_PATH", "state.json"))
 BATCH_LIMIT = int(os.environ.get("BATCH_LIMIT", "50"))
 # On the very first run, only pull mail newer than this many hours.
 FIRST_RUN_LOOKBACK_HOURS = int(os.environ.get("FIRST_RUN_LOOKBACK_HOURS", "24"))
+# Never forward more than this many messages in a single run.
+MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "25"))
 
 
 # --------------------------------------------------------------------------
-# tiny http helper
+# http
 # --------------------------------------------------------------------------
 
 def http(method, url, *, headers=None, data=None, form=None, timeout=60):
@@ -42,7 +49,6 @@ def http(method, url, *, headers=None, data=None, form=None, timeout=60):
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             body = e.read()
-            # 429/5xx are worth retrying with backoff; everything else is fatal.
             if e.code in (429, 500, 502, 503, 504) and attempt < 3:
                 time.sleep(2 ** attempt)
                 continue
@@ -63,11 +69,14 @@ def http_json(method, url, **kw):
 
 
 # --------------------------------------------------------------------------
-# oauth
+# zoho
 # --------------------------------------------------------------------------
 
-def zoho_access_token(acct):
-    """acct['region'] is the Zoho accounts domain, e.g. zoho.com / zoho.eu"""
+def api_host(acct):
+    return f"mail.{acct.get('region', 'zoho.com')}"
+
+
+def access_token(acct):
     region = acct.get("region", "zoho.com")
     out = http_json(
         "POST", f"https://accounts.{region}/oauth/v2/token",
@@ -79,108 +88,130 @@ def zoho_access_token(acct):
         },
     )
     if "access_token" not in out:
-        raise RuntimeError(f"Zoho token refresh failed for {acct['label']}: {out}")
+        raise RuntimeError(f"token refresh failed for {acct['label']}: {out}")
     return out["access_token"]
 
 
-def google_access_token(cfg):
-    out = http_json(
-        "POST", "https://oauth2.googleapis.com/token",
-        form={
-            "refresh_token": cfg["refresh_token"],
-            "client_id": cfg["client_id"],
-            "client_secret": cfg["client_secret"],
-            "grant_type": "refresh_token",
-        },
-    )
-    if "access_token" not in out:
-        raise RuntimeError(f"Google token refresh failed: {out}")
-    return out["access_token"]
-
-
-# --------------------------------------------------------------------------
-# zoho
-# --------------------------------------------------------------------------
-
-def zoho_api_host(acct):
-    # mail.zoho.com, mail.zoho.eu, ...
-    return f"mail.{acct.get('region', 'zoho.com')}"
+def auth(token):
+    return {"Authorization": f"Zoho-oauthtoken {token}"}
 
 
 def list_messages(acct, token, limit):
-    host = zoho_api_host(acct)
     qs = urllib.parse.urlencode({
         "limit": limit,
         "sortBy": "time",
         "sortOrder": "false",   # newest first
         "includeSent": "false",
     })
-    url = f"https://{host}/api/accounts/{acct['account_id']}/messages/view?{qs}"
-    out = http_json("GET", url,
-                    headers={"Authorization": f"Zoho-oauthtoken {token}"})
-    return out.get("data", []) or []
+    url = (f"https://{api_host(acct)}/api/accounts/{acct['account_id']}"
+           f"/messages/view?{qs}")
+    return http_json("GET", url, headers=auth(token)).get("data", []) or []
 
 
 def fetch_raw(acct, token, message_id):
-    host = zoho_api_host(acct)
-    url = (f"https://{host}/api/accounts/{acct['account_id']}"
+    url = (f"https://{api_host(acct)}/api/accounts/{acct['account_id']}"
            f"/messages/{message_id}/originalmessage")
-    out = http_json("GET", url,
-                    headers={"Authorization": f"Zoho-oauthtoken {token}"})
+    out = http_json("GET", url, headers=auth(token))
     raw = (out.get("data") or {}).get("originalContent")
     if not raw:
-        raise RuntimeError(f"no originalContent for message {message_id}")
-    return raw.encode("utf-8", "replace")
+        raise RuntimeError(f"no originalContent for {message_id}")
+    return raw
+
+
+def send_mail(acct, token, payload):
+    url = (f"https://{api_host(acct)}/api/accounts/{acct['account_id']}"
+           f"/messages")
+    return http_json("POST", url, data=json.dumps(payload).encode(),
+                     headers={**auth(token),
+                              "Content-Type": "application/json"})
 
 
 # --------------------------------------------------------------------------
-# gmail
+# message building
 # --------------------------------------------------------------------------
 
-def gmail_import(token, raw_bytes, label_ids):
-    qs = urllib.parse.urlencode({
-        "uploadType": "media",
-        "internalDateSource": "dateHeader",
-        "neverMarkSpam": "true",
-        "processForCalendar": "false",
-    })
-    url = f"https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/import?{qs}"
-    status, body = http("POST", url, data=raw_bytes, headers={
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "message/rfc822",
-    })
-    msg = json.loads(body)
-    if label_ids:
-        apply_labels(token, msg["id"], label_ids)
-    return msg["id"]
+def pick_body(msg):
+    """Return (content, content_type) for the best body part available."""
+    html_part = plain_part = None
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disp = (part.get_content_disposition() or "")
+        if disp == "attachment":
+            continue
+        ctype = part.get_content_type()
+        if ctype == "text/html" and html_part is None:
+            html_part = part
+        elif ctype == "text/plain" and plain_part is None:
+            plain_part = part
+
+    part = html_part or plain_part
+    if part is None:
+        return "(no readable body)", "html"
+    try:
+        text = part.get_content()
+    except Exception:
+        payload = part.get_payload(decode=True) or b""
+        text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+
+    if part is html_part:
+        return text, "html"
+    return "<pre style=\"white-space:pre-wrap;font:inherit\">" + \
+        html.escape(text) + "</pre>", "html"
 
 
-def apply_labels(token, msg_id, label_ids):
-    url = f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{msg_id}/modify"
-    http("POST", url,
-         data=json.dumps({"addLabelIds": label_ids}).encode(),
-         headers={"Authorization": f"Bearer {token}",
-                  "Content-Type": "application/json"})
+def attachment_names(msg):
+    names = []
+    for part in msg.walk():
+        if part.get_content_disposition() == "attachment":
+            names.append(part.get_filename() or "(unnamed)")
+    return names
 
 
-def ensure_label(token, name):
-    """Return the Gmail label id for `name`, creating it if needed."""
-    out = http_json("GET", "https://gmail.googleapis.com/gmail/v1/users/me/labels",
-                    headers={"Authorization": f"Bearer {token}"})
-    for lbl in out.get("labels", []):
-        if lbl["name"].lower() == name.lower():
-            return lbl["id"]
-    out = http_json(
-        "POST", "https://gmail.googleapis.com/gmail/v1/users/me/labels",
-        data=json.dumps({
-            "name": name,
-            "labelListVisibility": "labelShow",
-            "messageListVisibility": "show",
-        }).encode(),
-        headers={"Authorization": f"Bearer {token}",
-                 "Content-Type": "application/json"},
+def build_forward(raw, mailbox, destination):
+    msg = email.message_from_string(raw, policy=email.policy.default)
+
+    orig_from = str(msg.get("From", "") or "")
+    orig_to = str(msg.get("To", "") or "")
+    orig_cc = str(msg.get("Cc", "") or "")
+    orig_date = str(msg.get("Date", "") or "")
+    subject = str(msg.get("Subject", "") or "(no subject)")
+
+    body, _ = pick_body(msg)
+    names = attachment_names(msg)
+
+    rows = [("From", orig_from), ("To", orig_to)]
+    if orig_cc:
+        rows.append(("Cc", orig_cc))
+    rows.append(("Date", orig_date))
+    rows.append(("Delivered to", mailbox))
+    if names:
+        rows.append(("Attachments",
+                     html.escape(", ".join(names)) +
+                     " &mdash; not carried over; open the original in Zoho"))
+
+    header = (
+        '<div style="border-left:3px solid #ccc;padding:8px 12px;margin:0 0 16px;'
+        'font:13px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;color:#555">'
+        + "".join(
+            f'<div><b>{label}:</b> {html.escape(value) if label != "Attachments" else value}</div>'
+            for label, value in rows if value
+        )
+        + "</div>"
     )
-    return out["id"]
+
+    payload = {
+        "fromAddress": mailbox,
+        "toAddress": destination,
+        "subject": subject,
+        "contentType": "html",
+        "content": header + body,
+        "isAutoGenerated": True,
+    }
+    # Replying in Gmail should answer the real sender, not the Zoho mailbox.
+    if orig_from:
+        payload["replyTo"] = orig_from
+    return payload
 
 
 # --------------------------------------------------------------------------
@@ -203,45 +234,44 @@ def save_state(state):
 
 def run():
     try:
-        zoho_accounts = json.loads(os.environ["ZOHO_ACCOUNTS"])
-        gmail_cfg = json.loads(os.environ["GMAIL_CONFIG"])
+        accounts = json.loads(os.environ["ZOHO_ACCOUNTS"])
     except KeyError as e:
         sys.exit(f"missing env var: {e}")
 
-    gtoken = google_access_token(gmail_cfg)
     state = load_state()
     cutoff_default = int(time.time() * 1000) - FIRST_RUN_LOOKBACK_HOURS * 3600_000
     total = 0
     failed = False
 
-    for acct in zoho_accounts:
+    for acct in accounts:
         label = acct["label"]
+        mailbox = acct["email"]
+        destination = acct["forward_to"]
         acct_state = state.setdefault(label, {})
         last_seen = int(acct_state.get("last_received_time", cutoff_default))
         done_ids = set(acct_state.get("recent_ids", []))
 
         try:
-            ztoken = zoho_access_token(acct)
-            messages = list_messages(acct, ztoken, BATCH_LIMIT)
+            token = access_token(acct)
+            messages = list_messages(acct, token, BATCH_LIMIT)
         except Exception as e:
             print(f"[{label}] FAILED to read mailbox: {e}", file=sys.stderr)
             failed = True
             continue
 
-        label_id = None
-        if acct.get("gmail_label"):
-            label_id = ensure_label(gtoken, acct["gmail_label"])
-
-        # oldest first, so a crash mid-batch leaves a sane high-water mark
         new = [m for m in messages
                if int(m["receivedTime"]) > last_seen
                and m["messageId"] not in done_ids]
-        new.sort(key=lambda m: int(m["receivedTime"]))
+        new.sort(key=lambda m: int(m["receivedTime"]))   # oldest first
+
+        if len(new) > MAX_PER_RUN:
+            print(f"[{label}] {len(new)} new; forwarding first {MAX_PER_RUN}")
+            new = new[:MAX_PER_RUN]
 
         for m in new:
             try:
-                raw = fetch_raw(acct, ztoken, m["messageId"])
-                gmail_import(gtoken, raw, [label_id] if label_id else [])
+                raw = fetch_raw(acct, token, m["messageId"])
+                send_mail(acct, token, build_forward(raw, mailbox, destination))
             except Exception as e:
                 print(f"[{label}] skip {m['messageId']}: {e}", file=sys.stderr)
                 failed = True
@@ -250,10 +280,9 @@ def run():
             total += 1
             last_seen = max(last_seen, int(m["receivedTime"]))
             done_ids.add(m["messageId"])
-            print(f"[{label}] {m.get('subject', '(no subject)')[:70]}")
+            print(f"[{label}] -> {destination}: {m.get('subject', '(no subject)')[:60]}")
 
         acct_state["last_received_time"] = last_seen
-        # keep a short tail of ids to guard against equal-timestamp duplicates
         acct_state["recent_ids"] = sorted(done_ids)[-200:]
 
     save_state(state)
